@@ -1,0 +1,59 @@
+# Reusable: rescan the running :prod image for new, fixable CVEs. Opens (or updates) one issue if found.
+name: weekly-scan
+
+on:
+  workflow_call:
+    inputs:
+      image:
+        type: string
+        default: ""
+
+permissions: {}
+
+jobs:
+  scan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: read
+      issues: write
+    env:
+      TRIVY_VERSION: "0.77.0"
+      TRIVY_SHA256: "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6"
+    steps:
+      - name: Install trivy (checksum verified)
+        run: |
+          set -euo pipefail
+          B="$RUNNER_TEMP/bin"; mkdir -p "$B"; cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o trivy.tgz "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          echo "$TRIVY_SHA256  trivy.tgz" | sha256sum -c -
+          tar -xzf trivy.tgz -C "$B" trivy; echo "$B" >> "$GITHUB_PATH"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Scan :prod and report
+        env:
+          IN_IMAGE: ${{ inputs.image }}
+          REPO_NAME: ${{ github.event.repository.name }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          owner=$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
+          ref="ghcr.io/$owner/$(echo "${IN_IMAGE:-$REPO_NAME}" | tr '[:upper:]' '[:lower:]'):prod"
+          if trivy image --no-progress --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 --format table --output report.txt "$ref"; then
+            echo "No fixable HIGH/CRITICAL CVEs in $ref" >> "$GITHUB_STEP_SUMMARY"; exit 0
+          fi
+          body=$(printf 'Fixable HIGH/CRITICAL vulnerabilities found in `%s`.\n\nFix: push to develop (rebuild pulls patched base layers), test on staging, then tag a patch release.\n\n```\n%s\n```\n' "$ref" "$(head -c 60000 report.txt)")
+          existing=$(gh issue list -R "$GITHUB_REPOSITORY" --label security-scan --state open --json number --jq '.[0].number // empty')
+          if [ -n "$existing" ]; then gh issue comment "$existing" -R "$GITHUB_REPOSITORY" --body "$body"
+          else
+            gh label create security-scan -R "$GITHUB_REPOSITORY" --color B60205 --force >/dev/null
+            gh issue create -R "$GITHUB_REPOSITORY" --title "Weekly scan: fixable CVEs in :prod" --label security-scan --body "$body"
+          fi
+          echo "Fixable CVEs found; issue opened/updated" >> "$GITHUB_STEP_SUMMARY"

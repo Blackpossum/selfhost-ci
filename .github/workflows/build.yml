@@ -1,0 +1,176 @@
+# Reusable: secret scan -> build -> CVE scan -> (on develop) push, sign, attach SBOM, tag :staging
+# Called from each app repo. See examples/deploy.yml.
+name: build
+
+on:
+  workflow_call:
+    inputs:
+      image:
+        description: "Image name under ghcr.io/<owner>/ (default: repository name)"
+        type: string
+        default: ""
+      context:
+        type: string
+        default: "."
+      dockerfile:
+        type: string
+        default: "Dockerfile"
+      fail-on:
+        description: "Trivy severities that fail the build"
+        type: string
+        default: "CRITICAL"
+      publish-branch:
+        description: "Only pushes to this branch are published to :staging"
+        type: string
+        default: "develop"
+    secrets:
+      COSIGN_PRIVATE_KEY:
+        required: false
+      COSIGN_PASSWORD:
+        required: false
+
+permissions: {}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    env:
+      PUBLISH: ${{ github.event_name == 'push' && github.ref == format('refs/heads/{0}', inputs.publish-branch) }}
+      TRIVY_VERSION: "0.77.0"
+      TRIVY_SHA256: "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6"
+      GITLEAKS_VERSION: "8.30.1"
+      GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+      CRANE_VERSION: "0.22.1"
+      CRANE_SHA256: "0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0"
+    steps:
+      - name: Checkout (full history for the secret scan)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install pinned tools (checksums verified)
+        run: |
+          set -euo pipefail
+          B="$RUNNER_TEMP/bin"; mkdir -p "$B"; cd "$RUNNER_TEMP"
+          get() { curl -fsSL --retry 3 -o "$2" "$1"; echo "$3  $2" | sha256sum -c -; tar -xzf "$2" -C "$B" "${@:4}"; }
+          get "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" trivy.tgz "$TRIVY_SHA256" trivy
+          get "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" gitleaks.tgz "$GITLEAKS_SHA256" gitleaks
+          get "https://github.com/google/go-containerregistry/releases/download/v${CRANE_VERSION}/go-containerregistry_Linux_x86_64.tar.gz" crane.tgz "$CRANE_SHA256" crane
+          echo "$B" >> "$GITHUB_PATH"
+
+      - name: Secret scan (whole git history)
+        run: gitleaks git --redact --no-banner --exit-code 1 .
+
+      - name: Image name
+        id: img
+        env:
+          IN_IMAGE: ${{ inputs.image }}
+          REPO_NAME: ${{ github.event.repository.name }}
+        run: |
+          set -euo pipefail
+          owner=$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
+          name=$(echo "${IN_IMAGE:-$REPO_NAME}" | tr '[:upper:]' '[:lower:]')
+          echo "image=ghcr.io/$owner/$name" >> "$GITHUB_OUTPUT"
+          echo "short=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build (single-platform image, no attestation index)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ inputs.context }}
+          file: ${{ inputs.dockerfile }}
+          platforms: linux/amd64
+          load: true
+          push: false
+          provenance: false
+          sbom: false
+          tags: ${{ steps.img.outputs.image }}:sha-${{ steps.img.outputs.short }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: CVE scan (fails on ${{ inputs.fail-on }})
+        env:
+          REF: ${{ steps.img.outputs.image }}:sha-${{ steps.img.outputs.short }}
+          FAIL_ON: ${{ inputs.fail-on }}
+        run: |
+          set -euo pipefail
+          trivy image --no-progress --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --exit-code 0 "$REF"
+          trivy image --no-progress --scanners vuln --severity "$FAIL_ON" --ignore-unfixed --exit-code 1 --quiet "$REF"
+
+      - name: Log in to GHCR
+        if: env.PUBLISH == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push sha tag and resolve digest
+        if: env.PUBLISH == 'true'
+        id: push
+        env:
+          REF: ${{ steps.img.outputs.image }}:sha-${{ steps.img.outputs.short }}
+        run: |
+          set -euo pipefail
+          docker push --quiet "$REF"
+          mt=$(crane manifest "$REF" | jq -r .mediaType)
+          case "$mt" in
+            application/vnd.oci.image.manifest.v1+json|application/vnd.docker.distribution.manifest.v2+json) ;;
+            *) echo "::error::Expected a single image manifest, got $mt (Podman verifies the digest it pulls)"; exit 1 ;;
+          esac
+          echo "digest=$(crane digest "$REF")" >> "$GITHUB_OUTPUT"
+
+      - name: Install cosign
+        if: env.PUBLISH == 'true'
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: "v3.1.6"
+
+      - name: Sign, attach SBOM, self-verify
+        if: env.PUBLISH == 'true'
+        env:
+          COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
+          COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
+          TARGET: ${{ steps.img.outputs.image }}@${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [ -n "$COSIGN_PRIVATE_KEY" ] || { echo "::error::Secret COSIGN_PRIVATE_KEY missing (run selfhost-app add on the laptop)"; exit 1; }
+          # Legacy .sig tag format: the format Podman's policy.json can verify.
+          F="--new-bundle-format=false --use-signing-config=false --tlog-upload=false"
+          cosign sign --yes --key env://COSIGN_PRIVATE_KEY $F "$TARGET"
+          trivy image --no-progress --format cyclonedx --output sbom.cdx.json "$TARGET"
+          cosign attest --yes --key env://COSIGN_PRIVATE_KEY $F --type cyclonedx --predicate sbom.cdx.json "$TARGET"
+          cosign public-key --key env://COSIGN_PRIVATE_KEY > cosign.pub
+          cosign verify --key cosign.pub --insecure-ignore-tlog=true --new-bundle-format=false "$TARGET" > /dev/null
+          echo "Signature verified for $TARGET"
+
+      - name: Point :staging at the signed digest
+        if: env.PUBLISH == 'true'
+        env:
+          IMAGE: ${{ steps.img.outputs.image }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: crane tag "$IMAGE@$DIGEST" staging
+
+      - name: Summary
+        if: always()
+        env:
+          IMAGE: ${{ steps.img.outputs.image }}
+          SHORT: ${{ steps.img.outputs.short }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          {
+            echo "### Build ${SHORT}"
+            echo "- Image: \`${IMAGE}:sha-${SHORT}\`"
+            if [ "$PUBLISH" = true ]; then echo "- Digest: \`${DIGEST}\` (signed, SBOM attached, tagged \`:staging\`)"
+            else echo "- Not published (only pushes to the publish branch are)"; fi
+          } >> "$GITHUB_STEP_SUMMARY"
