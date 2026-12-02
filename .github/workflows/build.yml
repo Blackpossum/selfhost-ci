@@ -92,6 +92,8 @@ jobs:
           provenance: false
           sbom: false
           tags: ${{ steps.img.outputs.image }}:sha-${{ steps.img.outputs.short }}
+          build-args: |
+            APP_VERSION=sha-${{ steps.img.outputs.short }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
