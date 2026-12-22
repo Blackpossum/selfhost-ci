@@ -124,7 +124,13 @@ jobs:
           REF: ${{ steps.img.outputs.image }}:sha-${{ steps.img.outputs.short }}
         run: |
           set -euo pipefail
-          docker push --quiet "$REF"
+          # GHCR sometimes rejects a good image with "unknown blob"; a later push goes through.
+          for try in 1 2 3; do
+            docker push --quiet "$REF" && break
+            [ "$try" -lt 3 ] || { echo "::error::Push failed 3 times"; exit 1; }
+            echo "::warning::Push attempt $try failed, retrying"
+            sleep $((try * 15))
+          done
           mt=$(crane manifest "$REF" | jq -r .mediaType)
           case "$mt" in
             application/vnd.oci.image.manifest.v1+json|application/vnd.docker.distribution.manifest.v2+json) ;;
